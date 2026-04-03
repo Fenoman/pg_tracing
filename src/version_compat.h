@@ -84,4 +84,32 @@ extern void *guc_malloc(int elevel, size_t size);
 			standard_ExecutorRun(queryDesc, direction, count);
 #endif
 
+/*
+ * Compat: read the current backend's transaction ID from PGPROC.
+ *
+ * Some PostgreSQL-compatible distributions store PGPROC.xid as
+ * pg_atomic_uint64 (8 bytes) instead of plain TransactionId (4 bytes).
+ * We detect the field layout at compile time by comparing sizeof — the
+ * atomic struct is always larger than the scalar.  The compiler
+ * dead-code-eliminates the unused branch at any optimisation level;
+ * the void * round-trip keeps both branches syntactically valid.
+ */
+#include "access/transam.h"
+#include "storage/proc.h"
+
+static inline TransactionId
+pg_tracing_read_myproc_xid(void)
+{
+	void	   *xid_field = (void *) &MyProc->xid;
+
+	if (sizeof(((PGPROC *) 0)->xid) == sizeof(TransactionId))
+		return *(TransactionId *) xid_field;
+	else
+		return (TransactionId) pg_atomic_read_u64(
+					(volatile pg_atomic_uint64 *) xid_field);
+}
+
+#define pg_tracing_myproc_has_valid_xid() \
+	TransactionIdIsValid(pg_tracing_read_myproc_xid())
+
 #endif							/* VERSION_COMPAT_H */

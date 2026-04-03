@@ -2305,7 +2305,7 @@ pg_tracing_xact_callback(XactEvent event, void *arg)
 				 * was assigned). Commit on a read only transaction is mostly
 				 * a no-op and would create more noise than anything
 				 */
-				bool		is_modifying_xact = MyProc->xid != InvalidTransactionId;
+				bool		is_modifying_xact = pg_tracing_myproc_has_valid_xid();
 
 				if (traceparent->sampled && is_modifying_xact)
 				{
