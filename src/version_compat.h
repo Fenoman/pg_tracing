@@ -112,4 +112,27 @@ pg_tracing_read_myproc_xid(void)
 #define pg_tracing_myproc_has_valid_xid() \
 	TransactionIdIsValid(pg_tracing_read_myproc_xid())
 
+/*
+ * Compat: report the current backend's query ID to pg_stat_activity.
+ *
+ * Postgres Pro 18 has no pgstat_report_query_id(). Its replacement,
+ * pgstat_report_id(id, st_id, force), writes the ID to the PgBackendStatus
+ * field st_id points to and otherwise behaves the same. The server's own
+ * callers pass &MyBEEntry->st_query_id. The MyBEEntry check keeps that
+ * address computation away from a NULL pointer.
+ */
+#include "utils/backend_status.h"
+
+#if defined(PGPRO_VERSION_NUM) && (PG_VERSION_NUM >= 180000)
+static inline void
+pg_tracing_report_query_id(int64 query_id, bool force)
+{
+	if (MyBEEntry != NULL)
+		pgstat_report_id(query_id, &MyBEEntry->st_query_id, force);
+}
+#else
+#define pg_tracing_report_query_id(query_id, force) \
+	pgstat_report_query_id(query_id, force)
+#endif
+
 #endif							/* VERSION_COMPAT_H */

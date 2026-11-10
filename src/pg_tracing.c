@@ -1884,7 +1884,7 @@ pg_tracing_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 cou
 	 * propagated with extended protocol. See
 	 * https://www.postgresql.org/message-id/flat/CA+427g8DiW3aZ6pOpVgkPbqK97ouBdf18VLiHFesea2jUk3XoQ@mail.gmail.com
 	 */
-	pgstat_report_query_id(queryDesc->plannedstmt->queryId, false);
+	pg_tracing_report_query_id(queryDesc->plannedstmt->queryId, false);
 
 	/* ExecutorRun is sampled */
 	initialize_trace_level();
@@ -2174,7 +2174,7 @@ pg_tracing_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	 * propagated with extended protocol. See
 	 * https://www.postgresql.org/message-id/flat/CA+427g8DiW3aZ6pOpVgkPbqK97ouBdf18VLiHFesea2jUk3XoQ@mail.gmail.com
 	 */
-	pgstat_report_query_id(pstmt->queryId, false);
+	pg_tracing_report_query_id(pstmt->queryId, false);
 
 	/*
 	 * Keep track if we're in a declare cursor as we want to disable query
