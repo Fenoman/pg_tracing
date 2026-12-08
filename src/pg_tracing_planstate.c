@@ -78,6 +78,28 @@ get_traced_planstate(PlanState *planstate)
 }
 
 /*
+ * Get the start of a node from its traced planstate, or the fallback start if
+ * the node has no traced planstate.
+ *
+ * At its end, a query drops the traced planstates registered below its nested
+ * level: its own and those of another query running at the same nested level.
+ * Such queries run interleaved:
+ * - the query of a set-returning SQL function evaluated one row at a time and
+ *   the other functions of the same target list
+ * - the query of the unnamed portal of the extended query protocol fetched in
+ *   several parts and the statements run between two fetches
+ * A node of the still running query executed only before the drop has no
+ * traced planstate left.
+ */
+static TimestampTz
+get_node_start(PlanState *planstate, TimestampTz fallback_start)
+{
+	TracedPlanstate *traced_planstate = get_traced_planstate(planstate);
+
+	return traced_planstate != NULL ? traced_planstate->node_start : fallback_start;
+}
+
+/*
  * Get traced_planstate from index
  */
 TracedPlanstate *
@@ -141,6 +163,15 @@ get_span_end_from_planstate(PlanState *planstate, TimestampTz plan_start, Timest
 		if (span_end_time > root_end)
 			span_end_time = root_end;
 	}
+
+	/*
+	 * A node without traced planstate starts at its parent start, see
+	 * get_node_start, up to the start of the last ExecutorRun of its nested
+	 * level. When this ExecutorRun failed, root_end can be the end of an
+	 * earlier one.
+	 */
+	if (span_end_time < plan_start)
+		span_end_time = plan_start;
 	return span_end_time;
 }
 
@@ -396,9 +427,7 @@ create_spans_from_planstate(PlanState *planstate, planstateTraceContext * planst
 			break;
 		case T_Hash:
 			/* For hash node, use the child's start */
-			traced_planstate = get_traced_planstate(outerPlanState(planstate));
-			Assert(traced_planstate != NULL);
-			span_start = traced_planstate->node_start;
+			span_start = get_node_start(outerPlanState(planstate), parent_start);
 
 			/*
 			 * We still need to generate a dedicated span_id since
@@ -409,13 +438,21 @@ create_spans_from_planstate(PlanState *planstate, planstateTraceContext * planst
 		default:
 
 			/*
-			 * We should have a traced_planstate, use it for span_start and
-			 * span_id
+			 * Use the traced_planstate for span_start and span_id. A node can
+			 * have none left, see get_node_start, fallback to the parent
+			 * start then.
 			 */
 			traced_planstate = get_traced_planstate(planstate);
-			Assert(traced_planstate != NULL);
-			span_start = traced_planstate->node_start;
-			span_id = traced_planstate->span_id;
+			if (traced_planstate != NULL)
+			{
+				span_start = traced_planstate->node_start;
+				span_id = traced_planstate->span_id;
+			}
+			else
+			{
+				span_start = parent_start;
+				span_id = generate_rnd_uint64();
+			}
 			break;
 	}
 	Assert(span_start > 0);
@@ -455,7 +492,7 @@ create_spans_from_planstate(PlanState *planstate, planstateTraceContext * planst
 		SubPlanState *sstate = (SubPlanState *) lfirst(l);
 		PlanState  *splan = sstate->planstate;
 		Span		initplan_span;
-		TracedPlanstate *initplan_traced_planstate;
+		TimestampTz initplan_start;
 		TimestampTz initplan_span_end;
 		uint64		init_plan_span_id;
 
@@ -465,19 +502,19 @@ create_spans_from_planstate(PlanState *planstate, planstateTraceContext * planst
 
 		/*
 		 * There's no specific init_plan planstate so we need to generate a
-		 * dedicated span_id. We will still use the child's traced planstate
-		 * to get the span's end.
+		 * dedicated span_id. We will still use the child's start to get the
+		 * span's start and end.
 		 */
-		initplan_traced_planstate = get_traced_planstate(splan);
+		initplan_start = get_node_start(splan, span_start);
 		init_plan_span_id = generate_rnd_uint64();
-		initplan_span_end = get_span_end_from_planstate(splan, initplan_traced_planstate->node_start, root_end);
+		initplan_span_end = get_span_end_from_planstate(splan, initplan_start, root_end);
 
 		initplan_span = create_span_node(splan, planstateTraceContext,
 										 &init_plan_span_id, span_id, query_id,
-										 SPAN_NODE_INIT_PLAN, sstate->subplan->plan_name, initplan_traced_planstate->node_start, initplan_span_end);
+										 SPAN_NODE_INIT_PLAN, sstate->subplan->plan_name, initplan_start, initplan_span_end);
 		store_span(&initplan_span);
 		/* Use the initplan span as a parent */
-		create_spans_from_planstate(splan, planstateTraceContext, initplan_span.span_id, query_id, initplan_traced_planstate->node_start, root_end, latest_end);
+		create_spans_from_planstate(splan, planstateTraceContext, initplan_span.span_id, query_id, initplan_start, root_end, latest_end);
 	}
 
 	/* Handle sub plans */
@@ -487,7 +524,7 @@ create_spans_from_planstate(PlanState *planstate, planstateTraceContext * planst
 		SubPlan    *sp = sstate->subplan;
 		PlanState  *splan = sstate->planstate;
 		Span		subplan_span;
-		TracedPlanstate *subplan_traced_planstate;
+		TimestampTz subplan_start;
 		TimestampTz subplan_span_end;
 		uint64		subplan_span_id;
 
@@ -497,11 +534,11 @@ create_spans_from_planstate(PlanState *planstate, planstateTraceContext * planst
 
 		/*
 		 * Same as initplan, we create a dedicated span node for subplan but
-		 * still use the tracedplan to get the end.
+		 * still use the child's start to get the span's start and end.
 		 */
-		subplan_traced_planstate = get_traced_planstate(splan);
+		subplan_start = get_node_start(splan, span_start);
 		subplan_span_id = generate_rnd_uint64();
-		subplan_span_end = get_span_end_from_planstate(subplan_traced_planstate->planstate, subplan_traced_planstate->node_start, root_end);
+		subplan_span_end = get_span_end_from_planstate(splan, subplan_start, root_end);
 
 		/*
 		 * Push subplan as an ancestor so that we can resolve referent of
@@ -512,9 +549,9 @@ create_spans_from_planstate(PlanState *planstate, planstateTraceContext * planst
 
 		subplan_span = create_span_node(splan, planstateTraceContext,
 										&subplan_span_id, span_id, query_id,
-										SPAN_NODE_SUBPLAN, sstate->subplan->plan_name, subplan_traced_planstate->node_start, subplan_span_end);
+										SPAN_NODE_SUBPLAN, sstate->subplan->plan_name, subplan_start, subplan_span_end);
 		store_span(&subplan_span);
-		child_end = create_spans_from_planstate(splan, planstateTraceContext, subplan_span.span_id, query_id, subplan_traced_planstate->node_start,
+		child_end = create_spans_from_planstate(splan, planstateTraceContext, subplan_span.span_id, query_id, subplan_start,
 												root_end, latest_end);
 
 		if (planstateTraceContext->deparse_ctx)
@@ -653,7 +690,16 @@ process_planstate(const Traceparent * traceparent, const QueryDesc *queryDesc,
 	TimestampTz latest_end = 0;
 
 	if (queryDesc->planstate == NULL || queryDesc->planstate->instrument == NULL)
+	{
+		/*
+		 * No span from the planstate of this query, as the query of a cursor.
+		 * The queries it ran can still have left traced planstates, as one
+		 * that failed in a fetch and whose memory a rolled back
+		 * subtransaction freed.
+		 */
+		drop_traced_planstates();
 		return;
+	}
 
 	planstateTraceContext.rtable_names = select_rtable_names_for_explain(queryDesc->plannedstmt->rtable, rels_used);
 	planstateTraceContext.trace_id = traceparent->trace_id;

@@ -57,6 +57,7 @@
 #include "pg_tracing.h"
 #include "storage/ipc.h"
 #include "storage/proc.h"
+#include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/varlena.h"
 #include "utils/lsyscache.h"
@@ -221,9 +222,6 @@ static StringInfo parameters_buffer;
 
 /* Current nesting depth of Planner+ExecutorRun+ProcessUtility calls */
 int			nested_level = 0;
-
-/* Whether we're in a cursor declaration */
-static bool within_declare_cursor = false;
 
 /* Commit span used in xact callbacks */
 static Span commit_span;
@@ -1324,7 +1322,6 @@ cleanup_tracing(void)
 	 * parse_traceparent.
 	 */
 	reset_traceparent(&executor_traceparent);
-	within_declare_cursor = false;
 	current_trace_spans = NULL;
 	per_level_infos = NULL;
 	top_span_end_candidate = 0;
@@ -1792,6 +1789,33 @@ pg_tracing_planner_hook(Query *query, const char *query_string, int cursorOption
 }
 
 /*
+ * Check whether the executor starts the query of a cursor that can be fetched
+ * in several parts: DECLARE CURSOR, an SPI cursor as for a PL/pgSQL FOR loop
+ * over a query or OPEN, or a named portal of the extended query protocol.
+ *
+ * Only a portal running a single SELECT without data-modifying WITH keeps
+ * its executor between fetches. Another portal, as one of UPDATE RETURNING,
+ * runs its statements to completion at the first fetch.
+ *
+ * The executor starts the query of this portal while the portal is active,
+ * with the plan of the portal. A statement run meanwhile, as when partition
+ * pruning calls a function, has a plan of its own.
+ *
+ * Cursors are listed in pg_cursors and have a name. Other portals:
+ * - the portals of a simple query and of EXECUTE are not listed
+ * - the unnamed portal of the extended query protocol runs most statements
+ *   sent with this protocol
+ */
+static bool
+is_cursor_query_start(const QueryDesc *queryDesc)
+{
+	return ActivePortal != NULL && ActivePortal->visible &&
+		ActivePortal->name[0] != '\0' &&
+		ActivePortal->strategy == PORTAL_ONE_SELECT &&
+		queryDesc->plannedstmt == linitial(ActivePortal->stmts);
+}
+
+/*
  * ExecutorStart hook: Activate query instrumentation if query is sampled.
  * Tracing can be started here if the query used a cached plan and passes the
  * random sample_rate.
@@ -1853,14 +1877,19 @@ pg_tracing_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	/*
 	 * We only need full instrumentation if we generate spans from planstate.
 	 *
-	 * If we're within a cursor declaration, we won't be able to generate
-	 * spans from planstate due to cursor behaviour. Fetches will only call
-	 * ExecutorRun and Closing the cursor will call ExecutorFinish and
-	 * ExecutorEnd. We won't have the start of the planstate available and
-	 * representing a node that has a fragmented execution doesn't fit our
-	 * current model. So we disable full query instrumentation for cursors.
+	 * We disable full query instrumentation for a cursor, as one of DECLARE
+	 * CURSOR or of a PL/pgSQL FOR loop over a query. We won't be able to
+	 * generate spans from its planstate:
+	 *
+	 * - fetches only call ExecutorRun and closing the cursor calls
+	 *   ExecutorFinish and ExecutorEnd. The start of the planstate is not
+	 *   available and a node with a fragmented execution doesn't fit our
+	 *   current model.
+	 * - between fetches, other statements, as those of the loop body, run
+	 *   and end at the nested level of the cursor and drop its traced
+	 *   planstates.
 	 */
-	if (pg_tracing_planstate_spans && !within_declare_cursor)
+	if (pg_tracing_planstate_spans && !is_cursor_query_start(queryDesc))
 		queryDesc->instrument_options = INSTRUMENT_ALL;
 
 	if (prev_ExecutorStart)
@@ -2233,12 +2262,6 @@ pg_tracing_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	 * https://www.postgresql.org/message-id/flat/CA+427g8DiW3aZ6pOpVgkPbqK97ouBdf18VLiHFesea2jUk3XoQ@mail.gmail.com
 	 */
 	pg_tracing_report_query_id(pstmt->queryId, false);
-
-	/*
-	 * Keep track if we're in a declare cursor as we want to disable query
-	 * instrumentation in this case.
-	 */
-	within_declare_cursor = nodeTag(pstmt->utilityStmt) == T_DeclareCursorStmt;
 
 	/*
 	 * Save whether we're in an aborted transaction. A rollback will reset the

@@ -167,7 +167,7 @@ WHERE name ='PgTracing Spans';
 
 ### pg_tracing.planstate_spans (boolean)
 
-Controls if spans should be generated from the executed query plan. The default value is true.
+Controls if spans should be generated from the executed query plan. The SELECT query of a cursor without data-modifying WITH, such as one opened by DECLARE CURSOR, by a PL/pgSQL FOR loop over a query or as a named portal of the extended query protocol, can be fetched in several parts and generates no spans from its plan. The default value is true.
 
 ### pg_tracing.sample_rate (real)
 
