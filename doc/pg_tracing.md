@@ -116,7 +116,11 @@ Discards all statistics gathered so far by `pg_tracing`. Span buffer is not empt
 
 ### pg_tracing_spans(boolean)
 
-The `pg_tracing_consume_spans` and `pg_tracing_peek_spans` views are defined in terms of a function named `pg_tracing_spans`. It is possible for clients to call the `pg_tracing_spans` function directly. By calling `pg_tracing_spans` with consume false, spans won't be removed from the span buffer. With consume true, read spans will be deleted. By default, this function can only be executed by superusers. Access may be granted to others using `GRANT`.
+The `pg_tracing_consume_spans` and `pg_tracing_peek_spans` views are defined in terms of a function named `pg_tracing_spans`. It is possible for clients to call the `pg_tracing_spans` function directly. By calling `pg_tracing_spans` with consume false, spans won't be removed from the span buffer. With consume true, read spans will be deleted. By default, this function and both views can only be used by superusers and members of `pg_read_all_stats`. Access may be granted to others using `GRANT`. Version 0.1.0 of the extension lets only superusers execute this function, so members of `pg_read_all_stats` can't read the views either. `ALTER EXTENSION pg_tracing UPDATE` grants it to `pg_read_all_stats` in an existing installation.
+
+### pg_tracing_json_spans()
+
+Returns the spans of the span buffer as OTLP json without removing them. Spans can include query texts and parameter values of all sessions. By default, this function can only be executed by superusers and members of `pg_read_all_stats`. Access may be granted to others using `GRANT`. Version 0.1.0 of the extension lets any role execute it. `ALTER EXTENSION pg_tracing UPDATE` applies the restriction to an existing installation.
 
 ## Parameters
 

@@ -1,5 +1,5 @@
 MODULE_big = pg_tracing
-DATA       = pg_tracing--0.1.0.sql
+DATA       = pg_tracing--0.1.0.sql pg_tracing--0.1.0--0.1.0-1.sql
 PGFILEDESC = "pg_tracing - Distributed Tracing for PostgreSQL"
 SHLIB_LINK = -lcurl
 PG_CFLAGS = -Werror
@@ -59,7 +59,7 @@ endif
 
 REGRESSCHECKS += sample planstate planstate_bitmap planstate_hash \
 				 planstate_union parallel subxact full_buffer \
-				 guc nested wal nested_consume cleanup
+				 guc nested wal nested_consume cleanup privileges
 
 TAP_TESTS = 1
 
