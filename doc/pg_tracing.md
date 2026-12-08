@@ -183,7 +183,7 @@ Controls which statements should be generated. Specify `top` to only generate sp
 
 ### pg_tracing.track_utility (boolean)
 
-Controls whether spans should be generated for utility statements. Utility commands are all those other than `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TABLE`, and `MERGE`. The default value is `on`.
+Controls whether spans should be generated for utility statements. Utility commands are all those other than `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TABLE`, and `MERGE`. When disabled, statements nested in a top-level utility statement, such as the body of a `DO` block or of a procedure called with `CALL`, generate no spans either. The default value is `on`.
 
 ### pg_tracing.sample_rate (real)
 

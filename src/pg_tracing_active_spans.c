@@ -31,13 +31,12 @@ cleanup_active_spans(void)
 }
 
 /*
- * Push a new active span to the active_spans stack
+ * Make room for a new active span. Growing the stack may move it, so this is
+ * called before taking pointers to active spans.
  */
-static Span *
-allocate_new_active_span(MemoryContext context)
+static void
+reserve_active_span(MemoryContext context)
 {
-	Span	   *span;
-
 	if (active_spans == NULL)
 	{
 		active_spans = MemoryContextAllocZero(context,
@@ -48,12 +47,24 @@ allocate_new_active_span(MemoryContext context)
 	{
 		int			old_spans_max = active_spans->max;
 
-		active_spans->max *= 2;
+		/* Update max only once the allocation succeeded */
 		active_spans = repalloc0(active_spans,
 								 sizeof(pgTracingSpans) + old_spans_max * sizeof(Span),
 								 sizeof(pgTracingSpans) + old_spans_max * 2 * sizeof(Span));
+		active_spans->max = old_spans_max * 2;
 	}
+}
 
+/*
+ * Push a new active span to the active_spans stack. The caller reserves room
+ * with reserve_active_span.
+ */
+static Span *
+allocate_new_active_span(void)
+{
+	Span	   *span;
+
+	Assert(active_spans != NULL && active_spans->end < active_spans->max);
 	span = &active_spans->spans[active_spans->end++];
 	span->nested_level = nested_level;
 	span->span_id = 0;
@@ -223,8 +234,12 @@ Span *
 push_child_active_span(MemoryContext context, const SpanContext * span_context,
 					   SpanType span_type)
 {
-	Span	   *parent_span = peek_active_span();
-	Span	   *span = allocate_new_active_span(context);
+	Span	   *parent_span;
+	Span	   *span;
+
+	reserve_active_span(context);
+	parent_span = peek_active_span();
+	span = allocate_new_active_span();
 
 	begin_span(span_context->traceparent->trace_id, span, span_type, NULL,
 			   parent_span->span_id, span_context->query_id, span_context->start_time);
@@ -246,8 +261,12 @@ Span *
 push_active_span(MemoryContext context, const SpanContext * span_context, SpanType span_type,
 				 HookType hook_type)
 {
-	Span	   *span = peek_active_span_for_current_level();
-	Span	   *parent_span = peek_active_span();
+	Span	   *span;
+	Span	   *parent_span;
+
+	reserve_active_span(context);
+	span = peek_active_span_for_current_level();
+	parent_span = peek_active_span();
 
 	if (span == NULL)
 	{
@@ -255,7 +274,7 @@ push_active_span(MemoryContext context, const SpanContext * span_context, SpanTy
 		 * No active span or it belongs to the previous level, allocate a new
 		 * one
 		 */
-		span = allocate_new_active_span(context);
+		span = allocate_new_active_span();
 		if (next_active_span.span_id > 0)
 		{
 			/* next_active_span is valid, use it and reset it */

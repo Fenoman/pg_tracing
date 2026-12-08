@@ -59,7 +59,7 @@ endif
 
 REGRESSCHECKS += sample planstate planstate_bitmap planstate_hash \
 				 planstate_union parallel subxact full_buffer \
-				 guc nested wal nested_consume cleanup privileges
+				 guc nested wal nested_consume track_utility_off cleanup privileges
 
 TAP_TESTS = 1
 

@@ -1188,20 +1188,20 @@ is_query_sampled(const Traceparent * traceparent)
  * Check whether a statement without its own sampled trace context joins the
  * trace of the ongoing transaction.
  *
- * At root level it always does. A nested statement joins only while the trace
- * of its root statement is ongoing.
+ * At root level it always does. A nested statement joins only when the stack
+ * of active spans has a span to be its parent. The trace of a transaction
+ * stays open across its statements, while the stack may be empty:
  *
- * pg_tracing_consume_spans, pg_tracing_peek_spans and pg_tracing_json_spans
- * reset the tracing state when called within a traced statement. The active
- * spans of the outer levels are gone after that, and a nested statement traced
- * afterwards would have no parent span.
+ * - pg_tracing_consume_spans, pg_tracing_peek_spans and pg_tracing_json_spans
+ *   reset the tracing state when called within a traced statement.
+ * - A root utility statement is not traced with track_utility off.
  */
 static bool
 can_join_tx_trace(const Traceparent * traceparent)
 {
 	if (traceparent->sampled || !tx_traceparent.sampled)
 		return false;
-	return nested_level == 0 || current_trace_spans != NULL;
+	return nested_level == 0 || peek_active_span() != NULL;
 }
 
 /*
@@ -1704,10 +1704,10 @@ pg_tracing_planner_hook(Query *query, const char *query_string, int cursorOption
 	/*
 	 * For nested planning (parse sampled and executor not sampled), we need
 	 * to use parse_traceparent. As in can_join_tx_trace, a nested statement
-	 * only joins the ongoing trace of its root statement.
+	 * needs an active span as parent.
 	 */
 	bool		is_nested_planning = nested_level > 0 && !executor_traceparent.sampled &&
-		parse_traceparent.sampled && current_trace_spans != NULL;
+		parse_traceparent.sampled && peek_active_span() != NULL;
 
 	if (nested_level > 0 && !is_nested_planning)
 	{
@@ -2174,6 +2174,12 @@ pg_tracing_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	bool		in_aborted_transaction;
 	Traceparent *traceparent = &executor_traceparent;
 
+	/*
+	 * Save track utility value since this value could be modified by a SET
+	 * command
+	 */
+	track_utility = pg_tracing_track_utility;
+
 	if (nested_level == 0)
 	{
 		/* We're at root level, copy the parse traceparent */
@@ -2184,8 +2190,16 @@ pg_tracing_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		current_query_id = pstmt->queryId;
 	}
 
-	/* Use tx_traceparent if the whole tx is traced */
-	if (can_join_tx_trace(traceparent))
+	/*
+	 * With track_utility off, a root utility statement is not traced. Its
+	 * nested statements would have no parent span and are not traced either.
+	 * The commit of a sampled transaction then takes tx_traceparent, see
+	 * pg_tracing_xact_callback. Otherwise, use tx_traceparent if the whole tx
+	 * is traced.
+	 */
+	if (nested_level == 0 && !track_utility)
+		reset_traceparent(traceparent);
+	else if (can_join_tx_trace(traceparent))
 		*traceparent = tx_traceparent;
 
 	if (!pg_tracing_enabled(traceparent, nested_level))
@@ -2225,12 +2239,6 @@ pg_tracing_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	 * instrumentation in this case.
 	 */
 	within_declare_cursor = nodeTag(pstmt->utilityStmt) == T_DeclareCursorStmt;
-
-	/*
-	 * Save track utility value since this value could be modified by a SET
-	 * command
-	 */
-	track_utility = pg_tracing_track_utility;
 
 	/*
 	 * Save whether we're in an aborted transaction. A rollback will reset the
@@ -2289,6 +2297,13 @@ pg_tracing_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	end_nested_level(span_end_time);
 	nested_level--;
 
+	/*
+	 * With track_utility off, the statement has no spans of its own. The
+	 * active spans belong to the statement calling it.
+	 */
+	if (!track_utility)
+		return;
+
 	/* Update process utility span with number of processed rows */
 	if (qc != NULL)
 	{
@@ -2332,13 +2347,38 @@ static void
 pg_tracing_xact_callback(XactEvent event, void *arg)
 {
 	Traceparent *traceparent = &executor_traceparent;
+	Traceparent tx_commit_traceparent;
 	TimestampTz current_ts;
 
 	if (current_trace_spans == NULL)
+	{
+		/*
+		 * Tracing was reset within the transaction, for example by reading
+		 * spans. Drop the transaction block span, the next transaction would
+		 * take it as parent.
+		 */
+		if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+			event == XACT_EVENT_PREPARE)
+			reset_span(&tx_block_span);
 		return;
+	}
 
 	if (!executor_traceparent.sampled)
 		traceparent = &parse_traceparent;
+
+	/*
+	 * A root utility statement leaves no sampled trace context with
+	 * track_utility off. When it ends a sampled transaction, use the context
+	 * of the transaction. As for root statements, an ongoing transaction
+	 * block is the parent.
+	 */
+	if (!traceparent->sampled && tx_traceparent.sampled)
+	{
+		tx_commit_traceparent = tx_traceparent;
+		if (tx_block_span.span_id > 0)
+			tx_commit_traceparent.parent_id = tx_block_span.span_id;
+		traceparent = &tx_commit_traceparent;
+	}
 
 	switch (event)
 	{
