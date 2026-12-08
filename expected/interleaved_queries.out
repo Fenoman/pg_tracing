@@ -123,6 +123,14 @@ BEGIN
     RETURN v;
 END;
 $$;
+CREATE FUNCTION srf_stopped_by_limit() RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM interleaved_srf() LIMIT 1;
+    PERFORM interleaved_srf() LIMIT 1;
+    PERFORM 1;
+    RETURN 1;
+END;
+$$;
 CALL clean_spans();
 SELECT pg_tracing_reset();
  pg_tracing_reset 
@@ -277,6 +285,38 @@ SELECT count(*) FILTER (WHERE span_end < span_start) AS ends_before_start
 (1 row)
 
 CALL clean_spans();
+-- A LIMIT stops the set-returning SQL function before its last row. Its query
+-- ends while the executor of the PERFORM shuts down and gets a second span, one
+-- nested level below the PERFORM. The next statements of the PL/pgSQL function
+-- stay at the level of the PERFORM.
+SELECT srf_stopped_by_limit();
+ srf_stopped_by_limit 
+----------------------
+                    1
+(1 row)
+
+SELECT span_type, left(span_operation, 33) AS span_operation, lvl FROM peek_ordered_spans
+    WHERE span_type IN ('Select query', 'ExecutorRun', 'ExecutorFinish', 'TransactionCommit');
+  span_type   |          span_operation           | lvl 
+--------------+-----------------------------------+-----
+ Select query | SELECT srf_stopped_by_limit();    |   0
+ ExecutorRun  | ExecutorRun                       |   1
+ Select query | SELECT interleaved_srf() LIMIT $1 |   3
+ ExecutorRun  | ExecutorRun                       |   4
+ Select query | SELECT x.a + (SELECT count(*) FRO |   7
+ ExecutorRun  | ExecutorRun                       |   8
+ Select query | SELECT x.a + (SELECT count(*) FRO |   4
+ Select query | SELECT interleaved_srf() LIMIT $1 |   3
+ ExecutorRun  | ExecutorRun                       |   4
+ Select query | SELECT x.a + (SELECT count(*) FRO |   7
+ ExecutorRun  | ExecutorRun                       |   8
+ Select query | SELECT x.a + (SELECT count(*) FRO |   4
+ Select query | SELECT $1                         |   3
+ ExecutorRun  | ExecutorRun                       |   4
+ Select query | SELECT $1                         |   3
+(15 rows)
+
+CALL clean_spans();
 -- No span was dropped
 SELECT dropped_traces, dropped_spans FROM pg_tracing_info();
  dropped_traces | dropped_spans 
@@ -285,6 +325,7 @@ SELECT dropped_traces, dropped_spans FROM pg_tracing_info();
 (1 row)
 
 -- Cleanup
+DROP FUNCTION srf_stopped_by_limit;
 DROP FUNCTION cursor_failed_between_fetches;
 DROP FUNCTION interleaved_srf;
 DROP FUNCTION cursor_update_returning;

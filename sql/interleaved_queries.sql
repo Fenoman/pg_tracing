@@ -124,6 +124,14 @@ BEGIN
     RETURN v;
 END;
 $$;
+CREATE FUNCTION srf_stopped_by_limit() RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM interleaved_srf() LIMIT 1;
+    PERFORM interleaved_srf() LIMIT 1;
+    PERFORM 1;
+    RETURN 1;
+END;
+$$;
 CALL clean_spans();
 SELECT pg_tracing_reset();
 CALL clean_spans();
@@ -194,10 +202,20 @@ SELECT count(*) FILTER (WHERE span_end < span_start) AS ends_before_start
     FROM pg_tracing_peek_spans;
 CALL clean_spans();
 
+-- A LIMIT stops the set-returning SQL function before its last row. Its query
+-- ends while the executor of the PERFORM shuts down and gets a second span, one
+-- nested level below the PERFORM. The next statements of the PL/pgSQL function
+-- stay at the level of the PERFORM.
+SELECT srf_stopped_by_limit();
+SELECT span_type, left(span_operation, 33) AS span_operation, lvl FROM peek_ordered_spans
+    WHERE span_type IN ('Select query', 'ExecutorRun', 'ExecutorFinish', 'TransactionCommit');
+CALL clean_spans();
+
 -- No span was dropped
 SELECT dropped_traces, dropped_spans FROM pg_tracing_info();
 
 -- Cleanup
+DROP FUNCTION srf_stopped_by_limit;
 DROP FUNCTION cursor_failed_between_fetches;
 DROP FUNCTION interleaved_srf;
 DROP FUNCTION cursor_update_returning;

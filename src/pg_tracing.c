@@ -2168,11 +2168,35 @@ pg_tracing_ExecutorEnd(QueryDesc *queryDesc)
 	parent_end = per_level_infos[nested_level].executor_run_end;
 	process_query_desc(traceparent, queryDesc, 0, pg_tracing_deparse_plan, parent_end);
 
-	/* No need to increment nested level here */
-	if (prev_ExecutorEnd)
-		prev_ExecutorEnd(queryDesc);
-	else
-		standard_ExecutorEnd(queryDesc);
+	/*
+	 * Shutting down the executor can end a query left running one nested
+	 * level deeper, as the query of a set-returning SQL function stopped by
+	 * a LIMIT before its last row. Its ExecutorFinish and ExecutorEnd run
+	 * there and leave the top span of this query untouched.
+	 */
+	nested_level++;
+	PG_TRY();
+	{
+		if (prev_ExecutorEnd)
+			prev_ExecutorEnd(queryDesc);
+		else
+			standard_ExecutorEnd(queryDesc);
+	}
+	PG_CATCH();
+	{
+		if (current_trace_spans == NULL)
+			nested_level--;
+		else
+		{
+			span_end_time = GetCurrentTimestamp();
+			end_nested_level(span_end_time);
+			nested_level--;
+			handle_pg_error(traceparent, NULL, span_end_time);
+		}
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	nested_level--;
 
 	if (nested_level == 0 && top_span_end_candidate > 0)
 		span_end_time = top_span_end_candidate;
