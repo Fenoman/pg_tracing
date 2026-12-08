@@ -1185,6 +1185,26 @@ is_query_sampled(const Traceparent * traceparent)
 }
 
 /*
+ * Check whether a statement without its own sampled trace context joins the
+ * trace of the ongoing transaction.
+ *
+ * At root level it always does. A nested statement joins only while the trace
+ * of its root statement is ongoing.
+ *
+ * pg_tracing_consume_spans, pg_tracing_peek_spans and pg_tracing_json_spans
+ * reset the tracing state when called within a traced statement. The active
+ * spans of the outer levels are gone after that, and a nested statement traced
+ * afterwards would have no parent span.
+ */
+static bool
+can_join_tx_trace(const Traceparent * traceparent)
+{
+	if (traceparent->sampled || !tx_traceparent.sampled)
+		return false;
+	return nested_level == 0 || current_trace_spans != NULL;
+}
+
+/*
  * Extract traceparent from the query text.
  * Sampling rate will be applied to the traceparent.
  */
@@ -1266,7 +1286,7 @@ extract_trace_context(Traceparent * traceparent, ParseState *pstate,
 
 cleanup:
 	/* Check if the current transaction is sampled use it if it's the case */
-	if (!traceparent->sampled && tx_traceparent.sampled)
+	if (can_join_tx_trace(traceparent))
 	{
 		/* We have a sampled transaction, use the tx's traceparent */
 		Assert(!traceid_zero(tx_traceparent.trace_id));
@@ -1683,9 +1703,11 @@ pg_tracing_planner_hook(Query *query, const char *query_string, int cursorOption
 
 	/*
 	 * For nested planning (parse sampled and executor not sampled), we need
-	 * to use parse_traceparent.
+	 * to use parse_traceparent. As in can_join_tx_trace, a nested statement
+	 * only joins the ongoing trace of its root statement.
 	 */
-	bool		is_nested_planning = nested_level > 0 && !executor_traceparent.sampled && parse_traceparent.sampled;
+	bool		is_nested_planning = nested_level > 0 && !executor_traceparent.sampled &&
+		parse_traceparent.sampled && current_trace_spans != NULL;
 
 	if (nested_level > 0 && !is_nested_planning)
 	{
@@ -1728,11 +1750,26 @@ pg_tracing_planner_hook(Query *query, const char *query_string, int cursorOption
 	PG_CATCH();
 	{
 		nested_level--;
-		span_end_time = GetCurrentTimestamp();
-		handle_pg_error(traceparent, NULL, span_end_time);
+
+		/*
+		 * Tracing may have been aborted by a function evaluated during
+		 * planning, check for current_trace_spans
+		 */
+		if (current_trace_spans != NULL)
+		{
+			span_end_time = GetCurrentTimestamp();
+			handle_pg_error(traceparent, NULL, span_end_time);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/* Same as above, abort if tracing was disabled during planning */
+	if (current_trace_spans == NULL)
+	{
+		nested_level--;
+		return result;
+	}
 	span_end_time = GetCurrentTimestamp();
 	end_nested_level(span_end_time);
 	nested_level--;
@@ -2148,22 +2185,29 @@ pg_tracing_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	}
 
 	/* Use tx_traceparent if the whole tx is traced */
-	if (!traceparent->sampled && tx_traceparent.sampled)
+	if (can_join_tx_trace(traceparent))
 		*traceparent = tx_traceparent;
 
 	if (!pg_tracing_enabled(traceparent, nested_level))
 	{
 		/* No sampling, just go through the standard process utility */
 		nested_level++;
-		if (prev_ProcessUtility)
-			prev_ProcessUtility(pstmt, queryString, readOnlyTree,
-								context, params, queryEnv,
-								dest, qc);
-		else
-			standard_ProcessUtility(pstmt, queryString, readOnlyTree,
+		PG_TRY();
+		{
+			if (prev_ProcessUtility)
+				prev_ProcessUtility(pstmt, queryString, readOnlyTree,
 									context, params, queryEnv,
 									dest, qc);
-		nested_level--;
+			else
+				standard_ProcessUtility(pstmt, queryString, readOnlyTree,
+										context, params, queryEnv,
+										dest, qc);
+		}
+		PG_FINALLY();
+		{
+			nested_level--;
+		}
+		PG_END_TRY();
 		return;
 	}
 
